@@ -39,16 +39,10 @@ internal final class DataSource: NetworkDownloaderDelegate {
     private var fileHandle: FileHandle?
     private var isManifest: Bool
     private let segmentLimit: Int
-    
-    /// Generates a unique key for the file on disk.
-    ///
-    /// This key appends the byte range to the URL to prevent file collisions in fMP4 streams,
-    /// where the same URL is often used for both initialization and media segments.
-    private var storageKey: String {
-        if let r = range {
-            return "\(url.absoluteString)-\(r.lowerBound)-\(r.upperBound)"
-        }
-        return url.absoluteString
+
+    private var isFullRangeRequest: Bool {
+        guard let r = range else { return true }
+        return r.lowerBound == 0 && r.upperBound == Int.max
     }
     
     // MARK: - Initialization
@@ -78,7 +72,7 @@ internal final class DataSource: NetworkDownloaderDelegate {
     ///
     /// Checks the disk cache first; if the data is missing, initiates a network download.
     func start() {
-        if storage.exists(for: storageKey) {
+        if storage.exists(for: url.absoluteString) {
             if isManifest {
                 serveManifestFromCache()
             } else {
@@ -86,18 +80,23 @@ internal final class DataSource: NetworkDownloaderDelegate {
             }
             return
         }
-        
+
         if isManifest {
             downloadManifest()
         } else {
             startStreamDownload()
         }
     }
-    
+
     /// Cancels any active network tasks or file I/O.
     func cancel() {
         networkTask?.cancel()
+        let wasCaching = fileHandle != nil
         closeFileHandle()
+
+        if wasCaching {
+            storage.discardStreamFile(for: url.absoluteString)
+        }
     }
     
     private func closeFileHandle() {
@@ -108,15 +107,15 @@ internal final class DataSource: NetworkDownloaderDelegate {
     // MARK: - Disk Path (Cache Hit)
     
     private func serveFileFromDisk() {
-        let path = storage.getFilePath(for: storageKey)
-        
+        let path = storage.getFilePath(for: url.absoluteString)
+
         guard let handle = try? FileHandle(forReadingFrom: path) else {
             delegate?.didComplete(error: NSError(domain: "DiskError", code: 500))
             return
         }
-        
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64) ?? 0
-        
+
+        let fileSize = Int((try? FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64) ?? 0)
+
         if fileSize == 0 {
             try? handle.close()
             let headers = ["Content-Length": "0", "Content-Type": getMimeType(url: url)]
@@ -124,21 +123,43 @@ internal final class DataSource: NetworkDownloaderDelegate {
             delegate?.didComplete(error: nil)
             return
         }
-        
-        let headers = [
+
+        var start = 0
+        var end = fileSize
+        var status = 200
+        var headers = [
             "Content-Type": getMimeType(url: url),
-            "Content-Length": "\(fileSize)",
             "Accept-Ranges": "bytes"
         ]
-        
-        delegate?.didReceiveHeaders(headers: headers, status: 200)
-        
-        while true {
-            let data = handle.readData(ofLength: 64 * 1024)
+
+        if let r = range {
+            start = r.lowerBound
+            end = min(r.upperBound, fileSize)
+
+            if start >= end {
+                try? handle.close()
+                storage.delete(for: url.absoluteString)
+                startStreamDownload()
+                return
+            }
+
+            status = 206
+            headers["Content-Range"] = "bytes \(start)-\(end - 1)/\(fileSize)"
+        }
+
+        headers["Content-Length"] = "\(end - start)"
+        delegate?.didReceiveHeaders(headers: headers, status: status)
+
+        try? handle.seek(toOffset: UInt64(start))
+
+        var remaining = end - start
+        while remaining > 0 {
+            let data = handle.readData(ofLength: min(64 * 1024, remaining))
             if data.isEmpty { break }
             delegate?.didReceiveData(data: data)
+            remaining -= data.count
         }
-        
+
         try? handle.close()
         delegate?.didComplete(error: nil)
     }
@@ -153,8 +174,8 @@ internal final class DataSource: NetworkDownloaderDelegate {
     
     func didReceiveResponse(task: NetworkTask, response: URLResponse) {
         if let httpResponse = response as? HTTPURLResponse {
-            if (200...299).contains(httpResponse.statusCode) {
-                self.fileHandle = storage.initializeStreamFile(for: storageKey)
+            if (200...299).contains(httpResponse.statusCode) && isFullRangeRequest {
+                self.fileHandle = storage.initializeStreamFile(for: url.absoluteString)
             }
             
             var headers = [String:String]()
@@ -175,35 +196,38 @@ internal final class DataSource: NetworkDownloaderDelegate {
     }
     
     func didComplete(task: NetworkTask, error: Error?) {
+        let wasCaching = fileHandle != nil
         closeFileHandle()
-        
-        if error != nil {
-            if storage.exists(for: storageKey) {
-                storage.delete(for: storageKey)
+
+        if wasCaching {
+            if error == nil {
+                storage.finalizeStreamFile(for: url.absoluteString)
+            } else {
+                storage.discardStreamFile(for: url.absoluteString)
             }
         }
-        
+
         delegate?.didComplete(error: error)
     }
     
     // MARK: - Manifest Handling
     
     private func serveManifestFromCache() {
-        guard let data = storage.getCachedData(for: storageKey),
+        guard let data = storage.getCachedData(for: url.absoluteString),
               let content = String(data: data, encoding: .utf8) else {
             delegate?.didComplete(error: NSError(domain: "CacheError", code: 404))
             return
         }
         sendRewrittenManifest(content)
     }
-    
+
     private func downloadManifest() {
         let task = URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
             guard let self = self, let data = data, let content = String(data: data, encoding: .utf8) else {
                 self?.delegate?.didComplete(error: error ?? NSError(domain: "NetError", code: 500))
                 return
             }
-            self.storage.save(data: data, for: self.storageKey)
+            self.storage.save(data: data, for: self.url.absoluteString)
             self.sendRewrittenManifest(content)
         }
         task.resume()
