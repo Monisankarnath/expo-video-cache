@@ -160,26 +160,40 @@ internal final class VideoCacheStorage {
     
     // MARK: - Streaming API
     
-    /// Prepares a file for incremental (streaming) writes.
-    ///
-    /// Any existing file at the target path is deleted to ensure that
-    /// stale or partial data is not mixed with new content.
-    ///
-    /// - Parameter urlString: The remote URL or unique cache key.
-    /// - Returns: A `FileHandle` opened for writing, or `nil` if creation fails.
+    private func tempFilePath(for urlString: String) -> URL {
+        return getFilePath(for: urlString).appendingPathExtension("tmp")
+    }
+
     func initializeStreamFile(for urlString: String) -> FileHandle? {
+        let tempUrl = tempFilePath(for: urlString)
+
+        if fileManager.fileExists(atPath: tempUrl.path) {
+            try? fileManager.removeItem(at: tempUrl)
+        }
+
+        fileManager.createFile(
+            atPath: tempUrl.path,
+            contents: nil
+        )
+
+        return try? FileHandle(forWritingTo: tempUrl)
+    }
+
+    func finalizeStreamFile(for urlString: String) {
+        let tempUrl = tempFilePath(for: urlString)
         let fileUrl = getFilePath(for: urlString)
-        
+
+        guard fileManager.fileExists(atPath: tempUrl.path) else { return }
+
         if fileManager.fileExists(atPath: fileUrl.path) {
             try? fileManager.removeItem(at: fileUrl)
         }
-        
-        fileManager.createFile(
-            atPath: fileUrl.path,
-            contents: nil
-        )
-        
-        return try? FileHandle(forWritingTo: fileUrl)
+
+        try? fileManager.moveItem(at: tempUrl, to: fileUrl)
+    }
+
+    func discardStreamFile(for urlString: String) {
+        try? fileManager.removeItem(at: tempFilePath(for: urlString))
     }
     
     // MARK: - Maintenance
