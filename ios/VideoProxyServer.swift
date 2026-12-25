@@ -40,7 +40,7 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
     private let serverLock = NSLock()
 
     /// If true, only the first few segments of each video are cached.
-    private let headOnlyCache: Bool
+    private var headOnlyCache: Bool
 
     // Internal constant: How many segments to cache when headOnlyCache is true.
     private let HEAD_SEGMENT_LIMIT = 3
@@ -60,45 +60,90 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
     ///   - port: The local TCP port to bind the listener to.
     ///   - maxCacheSize: The maximum allowed size of the disk cache, in bytes.
     ///   - headOnlyCache: If true, only the first few segments of each video are cached.
-    init(port: Int, maxCacheSize: Int, headOnlyCache: Bool = false) {
+    ///   - cacheDirectory: Overrides the cache location. Used by tests for isolation.
+    init(port: Int, maxCacheSize: Int, headOnlyCache: Bool = false, cacheDirectory: URL? = nil) {
         self.port = port
-        self.storage = VideoCacheStorage(maxCacheSize: maxCacheSize)
+        self.storage = VideoCacheStorage(maxCacheSize: maxCacheSize, directory: cacheDirectory)
         self.headOnlyCache = headOnlyCache
     }
     
-    /// Starts the TCP server and begins accepting incoming connections.
+    /// The local URL through which `url` is cached, or `nil` if it can't be encoded.
+    static func proxyUrl(for url: String, port: Int) -> String? {
+        // `&` is legal in a query, but here it would end the `url` parameter.
+        let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&"))
+        guard let encoded = url.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        return "http://127.0.0.1:\(port)/proxy?url=\(encoded)"
+    }
+    
+    /// Changes the cache settings without interrupting playback.
+    func configure(maxCacheSize: Int, headOnlyCache: Bool) {
+        serverLock.lock()
+        self.headOnlyCache = headOnlyCache
+        serverLock.unlock()
+        storage.setMaxCacheSize(maxCacheSize)
+    }
+    
+    /// Starts the TCP server, returning once it is accepting connections.
     ///
     /// This method is thread-safe and prevents duplicate startup attempts.
     ///
-    /// - Throws: An error if the provided port is invalid or the listener fails to initialize.
+    /// - Throws: An error if the port is invalid or can't be bound, for example because it is in use.
     func start() throws {
-        serverLock.lock()
-        defer { serverLock.unlock() }
+        // A stopped listener takes a moment to release its port, for example after a JavaScript reload.
+        let deadline = Date().addingTimeInterval(1)
+        while true {
+            do {
+                return try bind()
+            } catch NWError.posix(.EADDRINUSE) where Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
+    
+    private func bind() throws {
+        guard let rawPort = UInt16(exactly: port), rawPort > 0, let localPort = NWEndpoint.Port(rawValue: rawPort) else {
+            throw Self.error("Invalid port: \(port)")
+        }
         
-        guard !_isRunning, listener == nil else {
+        serverLock.lock()
+        guard listener == nil else {
+            serverLock.unlock()
             return
         }
         
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
         parameters.serviceClass = .responsiveData
+        // Only this device may connect; otherwise anyone on the same network could use the proxy.
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: localPort)
         
-        guard let localPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
-            throw NSError(
-                domain: "VideoProxyServer",
-                code: 500,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid port: \(port)"]
-            )
+        let listener: NWListener
+        do {
+            listener = try NWListener(using: parameters)
+        } catch {
+            serverLock.unlock()
+            throw error
         }
+        self.listener = listener
+        serverLock.unlock()
         
-        let listener = try NWListener(using: parameters, on: localPort)
+        let started = DispatchSemaphore(value: 0)
+        var startError: Error?
         
-        listener.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            if case .failed = state {
-                DispatchQueue.global().async {
-                    self.stop()
-                }
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self = self, let listener = listener else { return }
+            switch state {
+            case .ready:
+                self.serverLock.lock()
+                if self.listener === listener { self._isRunning = true }
+                self.serverLock.unlock()
+                started.signal()
+            case .waiting(let error), .failed(let error):
+                startError = error
+                started.signal()
+                DispatchQueue.global().async { self.stop(listener) }
+            default:
+                break
             }
         }
         
@@ -106,13 +151,30 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
             self?.handleNewConnection(connection)
         }
         
-        listener.start(queue: .global(qos: .userInitiated))
-        self.listener = listener
-        self._isRunning = true
+        storage.removeAbandonedDownloads()
+        listener.start(queue: DispatchQueue(label: "com.videocache.listener", qos: .userInitiated))
+        
+        let result = started.wait(timeout: .now() + 5)
+        guard result == .success, startError == nil else {
+            stop(listener)
+            throw result == .success ? startError! : Self.error("Timed out binding port \(port)")
+        }
         
         DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 5.0) { [weak self] in
             self?.storage.prune()
         }
+    }
+    
+    private static func error(_ message: String) -> NSError {
+        NSError(domain: "VideoProxyServer", code: 500, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    
+    /// Stops the server if `failed` is still its listener.
+    private func stop(_ failed: NWListener) {
+        serverLock.lock()
+        let isCurrent = listener === failed
+        serverLock.unlock()
+        if isCurrent { stop() }
     }
     
     /// Stops the server and terminates all active client connections.
@@ -142,7 +204,9 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
     ///
     /// - Parameter connection: The incoming TCP connection.
     private func handleNewConnection(_ connection: NWConnection) {
+        serverLock.lock()
         let limit = headOnlyCache ? HEAD_SEGMENT_LIMIT : 0
+        serverLock.unlock()
 
         let handler = ClientConnectionHandler(
             connection: connection,

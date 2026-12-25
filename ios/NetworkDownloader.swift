@@ -65,6 +65,8 @@ final class NetworkDownloader {
     func download(url: URL, range: Range<Int>?, delegate: NetworkDownloaderDelegate) -> NetworkTask {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        // Compressed responses have no usable length to verify a download against.
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         
         if let range = range {
             let end = (range.upperBound == Int.max) ? "" : "\(range.upperBound - 1)"
