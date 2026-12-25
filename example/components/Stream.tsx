@@ -1,27 +1,21 @@
 import { clearVideoCacheAsync, VideoSource } from "expo-video";
-import React, { useRef, useState, useMemo } from "react";
+import React, { useEffect, useRef, useState, useMemo } from "react";
 import {
   FlatList,
   LayoutChangeEvent,
   Platform,
   StyleSheet,
   View,
-  ViewToken,
+  ListViewToken,
   TouchableOpacity,
   Text,
-  SafeAreaView,
 } from "react-native";
 import VideoItem from "./VideoItem";
 import { convertUrl, clearCache } from "../utils/videoCache";
+import { testVideos } from "../utils/testVideos";
 
-// 1. Raw Data Definition
-// We keep this outside to prevent recreation, but we store only plain strings.
-// We do NOT call convertUrl() here to avoid the Race Condition.
-const rawVideoData = [
-  {
-    uri: "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
-  },
-];
+// Set EXPO_PUBLIC_AUTO_ADVANCE to a number of seconds to step through every video hands-free.
+const autoAdvanceSeconds = Number(process.env.EXPO_PUBLIC_AUTO_ADVANCE ?? 0);
 
 // Helper to safely extract URI string from VideoSource
 const getUriFromSource = (source: VideoSource): string | null => {
@@ -41,7 +35,7 @@ export default function Stream() {
   // This runs ONLY when the component mounts. By this time, App.tsx
   // has already waited for startServer(), so the Native Module is ready.
   const videoSources = useMemo(() => {
-    return rawVideoData.map((item) => ({
+    return testVideos.map((item) => ({
       // iOS: Use Proxy | Android: Use Native Cache
       uri: convertUrl(item.uri, Platform.OS === "ios"),
       useCaching: Platform.OS === "android",
@@ -61,7 +55,7 @@ export default function Stream() {
       onViewableItemsChanged: ({
         viewableItems,
       }: {
-        viewableItems: ViewToken[];
+        viewableItems: ListViewToken[];
       }) => {
         if (viewableItems.length > 0 && viewableItems[0].isViewable) {
           setActiveViewableItem(getUriFromSource(viewableItems[0].item));
@@ -69,6 +63,17 @@ export default function Stream() {
       },
     },
   ]);
+
+  const listRef = useRef<FlatList>(null);
+  useEffect(() => {
+    if (!autoAdvanceSeconds || listHeight === 0) return;
+    let index = 0;
+    const timer = setInterval(() => {
+      index = (index + 1) % testVideos.length;
+      listRef.current?.scrollToIndex({ index, animated: index !== 0 });
+    }, autoAdvanceSeconds * 1000);
+    return () => clearInterval(timer);
+  }, [listHeight]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const { height } = e.nativeEvent.layout;
@@ -97,12 +102,14 @@ export default function Stream() {
     <View style={styles.container} onLayout={onLayout}>
       {listHeight > 0 && (
         <FlatList
+          ref={listRef}
           data={videoSources}
           extraData={activeViewableItem}
           style={styles.container}
-          renderItem={({ item }) => (
+          renderItem={({ item, index }) => (
             <VideoItem
               source={item}
+              video={testVideos[index]}
               isActive={activeViewableItem === getUriFromSource(item)}
               height={listHeight}
             />
@@ -127,11 +134,11 @@ export default function Stream() {
       )}
 
       {/* Clear Cache Button Overlay */}
-      <SafeAreaView style={styles.controls}>
+      <View style={styles.controls}>
         <TouchableOpacity style={styles.button} onPress={handleClearCache}>
           <Text style={styles.buttonText}>Clear Cache</Text>
         </TouchableOpacity>
-      </SafeAreaView>
+      </View>
     </View>
   );
 }
@@ -143,7 +150,7 @@ const styles = StyleSheet.create({
   },
   controls: {
     position: "absolute",
-    top: 50,
+    top: 70,
     right: 20,
     zIndex: 100,
   },

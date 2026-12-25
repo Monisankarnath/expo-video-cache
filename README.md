@@ -37,8 +37,11 @@ Unlike basic caching solutions that download files sequentially, this library im
 - **iOS HLS Support:** Full support for HLS playlists, MPEG-TS chunks, and Fragmented MP4 (fMP4) streams.
 - **Offline Playback:** Rewrites manifests on-the-fly. If a segment exists on disk, the player gets the local path. If not, it proxies the network request.
 - **Head-Only Smart Caching:** Optional mode that only caches the first few segments (~10-15 seconds) of each video. Segments beyond the limit are streamed directly from the CDN. Dramatically reduces disk usage in scroll-heavy vertical feeds where users swipe past most videos in seconds. Enable by passing `headOnlyCache: true` to `startServer()`.
-- **Instant Startup:** The server uses a "Wait-for-Ready" signal to ensure the socket is fully bound before returning a URL, eliminating race conditions on app launch.
-- **LRU Pruning:** Automatically manages disk usage. When the cache hits the limit (e.g., 1GB), it silently deletes the oldest files to make room for new content.
+- **Instant Startup:** `startServer()` resolves once the socket is accepting connections, and rejects if the port can't be bound (for example, because it is in use).
+- **LRU Pruning:** Automatically manages disk usage. When the cache goes over the limit (e.g., 1GB), it silently deletes the least recently used files.
+- **Complete Files Only:** Downloads become cache entries only once every byte has arrived, so cancelled or interrupted requests can't leave a truncated segment behind.
+- **Byte-Range fMP4:** Streams that address one large file through `#EXT-X-BYTERANGE` are cached range by range, with correct `206` responses on replay.
+- **Local Only:** The proxy accepts connections from the device itself, never from the network.
 - **Zero-Config Android:** On Android, this module acts as a pass-through, leveraging the native ExoPlayer's built-in caching engine.
 
 ## 📦 Installation
@@ -244,7 +247,17 @@ await VideoCache.startServer(9000, 1024 * 1024 * 1024, false);
 - **HLS only**: This library is strictly optimized for HLS (`.m3u8`).
 - **Avoid large MP4s**: Do not use this for large static MP4 files (e.g., 500MB movies). The overhead of the proxy provides no benefit over native caching for single large files.
 - **Lifecycle**: The server persists as long as the app is alive. You do not need to stop/start it between screens.
+- **Live streams**: Live playlists are always fetched from the origin; only finished (VOD) playlists are cached for offline use.
 - **DRM**: Encrypted streams (FairPlay) are currently not supported. The manifest rewriting process breaks the signature validation required for DRM.
+
+### 🧪 Development
+
+The iOS proxy has tests that run on macOS, without a simulator. They play real fMP4 through the proxy with `AVPlayer`, online and offline.
+
+```bash
+npm run test:ios             # everything that works without a network
+LIVE_HLS=1 npm run test:ios  # also plays Apple's MPEG-TS and fMP4 sample streams
+```
 
 ### 📄 License
 

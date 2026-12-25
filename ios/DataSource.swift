@@ -36,20 +36,14 @@ internal final class DataSource: NetworkDownloaderDelegate {
     weak var delegate: DataSourceDelegate?
     
     private var networkTask: NetworkTask?
-    private var fileHandle: FileHandle?
+    private var manifestTask: URLSessionDataTask?
     private var isManifest: Bool
     private let segmentLimit: Int
     
-    /// Generates a unique key for the file on disk.
-    ///
-    /// This key appends the byte range to the URL to prevent file collisions in fMP4 streams,
-    /// where the same URL is often used for both initialization and media segments.
-    private var storageKey: String {
-        if let r = range {
-            return "\(url.absoluteString)-\(r.lowerBound)-\(r.upperBound)"
-        }
-        return url.absoluteString
-    }
+    /// Guards the state below: `cancel()` and network callbacks arrive on different threads.
+    private let lock = NSLock()
+    private var writer: CacheWriter?
+    private var isCancelled = false
     
     // MARK: - Initialization
     
@@ -78,135 +72,210 @@ internal final class DataSource: NetworkDownloaderDelegate {
     ///
     /// Checks the disk cache first; if the data is missing, initiates a network download.
     func start() {
-        if storage.exists(for: storageKey) {
-            if isManifest {
-                serveManifestFromCache()
+        if isManifest {
+            if let data = storage.getCachedData(for: url.absoluteString), let content = Self.playlist(from: data) {
+                sendRewrittenManifest(content)
             } else {
-                serveFileFromDisk()
+                downloadManifest()
             }
             return
         }
         
-        if isManifest {
-            downloadManifest()
-        } else {
-            startStreamDownload()
+        if let file = storage.cachedFile(for: url.absoluteString, range: range), serve(file) {
+            return
         }
+        startStreamDownload()
     }
     
-    /// Cancels any active network tasks or file I/O.
+    /// Cancels any active network tasks and discards an incomplete download.
+    ///
+    /// The file must be cleaned up here: this object is released right after being cancelled,
+    /// so it never hears about the network task ending.
     func cancel() {
-        networkTask?.cancel()
-        closeFileHandle()
-    }
-    
-    private func closeFileHandle() {
-        try? fileHandle?.close()
-        fileHandle = nil
+        lock.lock()
+        isCancelled = true
+        writer?.discard()
+        writer = nil
+        let tasks = (networkTask, manifestTask)
+        lock.unlock()
+        
+        tasks.0?.cancel()
+        tasks.1?.cancel()
     }
     
     // MARK: - Disk Path (Cache Hit)
     
-    private func serveFileFromDisk() {
-        let path = storage.getFilePath(for: storageKey)
+    /// Sends cached bytes to the client.
+    /// - Returns: `false`, having sent nothing, if the file can't be opened.
+    private func serve(_ file: CachedFile) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: file.path) else { return false }
+        defer { try? handle.close() }
+        guard (try? handle.seek(toOffset: UInt64(file.fileOffset))) != nil else { return false }
         
-        guard let handle = try? FileHandle(forReadingFrom: path) else {
-            delegate?.didComplete(error: NSError(domain: "DiskError", code: 500))
-            return
-        }
-        
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: path.path)[.size] as? UInt64) ?? 0
-        
-        if fileSize == 0 {
-            try? handle.close()
-            let headers = ["Content-Length": "0", "Content-Type": getMimeType(url: url)]
-            delegate?.didReceiveHeaders(headers: headers, status: 200)
-            delegate?.didComplete(error: nil)
-            return
-        }
-        
-        let headers = [
+        var headers = [
             "Content-Type": getMimeType(url: url),
-            "Content-Length": "\(fileSize)",
+            "Content-Length": "\(file.length)",
             "Accept-Ranges": "bytes"
         ]
+        if range != nil {
+            let total = file.total.map(String.init) ?? "*"
+            headers["Content-Range"] = "bytes \(file.start)-\(file.start + file.length - 1)/\(total)"
+        }
+        delegate?.didReceiveHeaders(headers: headers, status: range == nil ? 200 : 206)
         
-        delegate?.didReceiveHeaders(headers: headers, status: 200)
-        
-        while true {
-            let data = handle.readData(ofLength: 64 * 1024)
+        var remaining = file.length
+        while remaining > 0 {
+            let data = handle.readData(ofLength: min(64 * 1024, remaining))
             if data.isEmpty { break }
+            remaining -= data.count
             delegate?.didReceiveData(data: data)
         }
         
-        try? handle.close()
-        delegate?.didComplete(error: nil)
+        delegate?.didComplete(error: remaining == 0 ? nil : NSError(domain: "DiskError", code: 500))
+        return true
     }
     
     // MARK: - Network Path (Cache Miss)
     
     private func startStreamDownload() {
-        self.networkTask = NetworkDownloader.shared.download(url: url, range: range, delegate: self)
+        let task = NetworkDownloader.shared.download(url: url, range: range, delegate: self)
+        lock.lock()
+        networkTask = task
+        let isCancelled = self.isCancelled
+        lock.unlock()
+        if isCancelled { task.cancel() }
+    }
+    
+    /// Decides whether, and as what, a response can be cached.
+    private func makeWriter(for response: HTTPURLResponse) -> CacheWriter? {
+        let key = url.absoluteString
+        
+        if response.statusCode == 200 {
+            // Also covers servers that ignore the Range header and send everything.
+            let isEncoded = response.value(forHTTPHeaderField: "Content-Encoding") != nil
+            let length = isEncoded ? nil : response.value(forHTTPHeaderField: "Content-Length").flatMap { Int($0) }
+            return storage.makeWriter(for: key, range: nil, start: 0, total: length, expectedLength: length)
+        }
+        
+        guard response.statusCode == 206, let range = range,
+              let header = response.value(forHTTPHeaderField: "Content-Range"),
+              let content = Self.parseContentRange(header),
+              content.start == range.lowerBound else { return nil }
+        
+        let length = content.end - content.start + 1
+        let isWhole = content.start == 0 && length == content.total
+        return storage.makeWriter(
+            for: key,
+            range: isWhole ? nil : range,
+            start: content.start,
+            total: content.total,
+            expectedLength: length
+        )
+    }
+    
+    /// Parses `bytes 0-99/1000`, where the total may be `*`.
+    private static func parseContentRange(_ header: String) -> (start: Int, end: Int, total: Int?)? {
+        let fields = header.lowercased().replacingOccurrences(of: "bytes", with: "")
+            .split(whereSeparator: { " -/=".contains($0) })
+        guard fields.count == 3, let start = Int(fields[0]), let end = Int(fields[1]), start <= end else { return nil }
+        return (start, end, Int(fields[2]))
     }
     
     // MARK: - NetworkDownloaderDelegate
     
     func didReceiveResponse(task: NetworkTask, response: URLResponse) {
-        if let httpResponse = response as? HTTPURLResponse {
-            if (200...299).contains(httpResponse.statusCode) {
-                self.fileHandle = storage.initializeStreamFile(for: storageKey)
-            }
-            
-            var headers = [String:String]()
-            for (k, v) in httpResponse.allHeaderFields {
-                if let ks = k as? String, let vs = v as? String { headers[ks] = vs }
-            }
-            
-            headers["Content-Type"] = getMimeType(url: url)
-            delegate?.didReceiveHeaders(headers: headers, status: httpResponse.statusCode)
-        }
+        guard let response = response as? HTTPURLResponse else { return }
+        
+        lock.lock()
+        if !isCancelled { writer = makeWriter(for: response) }
+        lock.unlock()
+        
+        var headers = forwardedHeaders(from: response)
+        headers["Content-Type"] = getMimeType(url: url)
+        delegate?.didReceiveHeaders(headers: headers, status: response.statusCode)
     }
     
     func didReceiveData(task: NetworkTask, data: Data) {
+        // Written first, so that a client that has everything can rely on it being cached.
+        lock.lock()
+        writer?.write(data)
+        lock.unlock()
+        
         delegate?.didReceiveData(data: data)
-        if let handle = fileHandle {
-            try? handle.write(contentsOf: data)
-        }
     }
     
     func didComplete(task: NetworkTask, error: Error?) {
-        closeFileHandle()
-        
-        if error != nil {
-            if storage.exists(for: storageKey) {
-                storage.delete(for: storageKey)
-            }
-        }
+        lock.lock()
+        if error == nil { writer?.finish() } else { writer?.discard() }
+        writer = nil
+        lock.unlock()
         
         delegate?.didComplete(error: error)
     }
     
+    /// Origin headers that still hold for the response this proxy sends.
+    private func forwardedHeaders(from response: HTTPURLResponse) -> [String: String] {
+        // These describe the origin's connection, or are set by the proxy itself.
+        var dropped: Set = ["connection", "keep-alive", "transfer-encoding", "content-type", "access-control-allow-origin"]
+        // URLSession has already decompressed the body, so its original length is wrong too.
+        if response.value(forHTTPHeaderField: "Content-Encoding") != nil {
+            dropped.formUnion(["content-encoding", "content-length"])
+        }
+        
+        var headers = [String: String]()
+        for (key, value) in response.allHeaderFields {
+            if let key = key as? String, let value = value as? String, !dropped.contains(key.lowercased()) {
+                headers[key] = value
+            }
+        }
+        return headers
+    }
+    
     // MARK: - Manifest Handling
     
-    private func serveManifestFromCache() {
-        guard let data = storage.getCachedData(for: storageKey),
-              let content = String(data: data, encoding: .utf8) else {
-            delegate?.didComplete(error: NSError(domain: "CacheError", code: 404))
-            return
-        }
-        sendRewrittenManifest(content)
+    /// Decodes a playlist, or returns `nil` if the data is something else, such as an error page.
+    private static func playlist(from data: Data) -> String? {
+        guard let content = String(data: data, encoding: .utf8) else { return nil }
+        let ignored = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))
+        return content.trimmingCharacters(in: ignored).hasPrefix("#EXTM3U") ? content : nil
+    }
+    
+    /// Whether a playlist can never change. Live playlists must be fetched again every time.
+    private static func isStatic(_ playlist: String) -> Bool {
+        playlist.contains("#EXT-X-STREAM-INF")
+            || playlist.contains("#EXT-X-ENDLIST")
+            || playlist.contains("#EXT-X-PLAYLIST-TYPE:VOD")
     }
     
     private func downloadManifest() {
-        let task = URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
-            guard let self = self, let data = data, let content = String(data: data, encoding: .utf8) else {
-                self?.delegate?.didComplete(error: error ?? NSError(domain: "NetError", code: 500))
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            guard let data = data, let response = response as? HTTPURLResponse, error == nil else {
+                self.delegate?.didComplete(error: error ?? NSError(domain: "NetError", code: 500))
                 return
             }
-            self.storage.save(data: data, for: self.storageKey)
+            guard response.statusCode == 200, let content = Self.playlist(from: data) else {
+                // Let the player see the origin's error, and try again next time.
+                let type = response.value(forHTTPHeaderField: "Content-Type") ?? self.getMimeType(url: self.url)
+                self.delegate?.didReceiveHeaders(
+                    headers: ["Content-Type": type, "Content-Length": "\(data.count)"],
+                    status: response.statusCode
+                )
+                self.delegate?.didReceiveData(data: data)
+                self.delegate?.didComplete(error: nil)
+                return
+            }
+            if Self.isStatic(content) {
+                self.storage.save(data: data, for: self.url.absoluteString)
+            }
             self.sendRewrittenManifest(content)
         }
-        task.resume()
+        lock.lock()
+        manifestTask = task
+        let isCancelled = self.isCancelled
+        lock.unlock()
+        if !isCancelled { task.resume() }
     }
     
     private func sendRewrittenManifest(_ content: String) {
@@ -268,9 +337,7 @@ internal final class DataSource: NetworkDownloaderDelegate {
         if line.hasPrefix("#") { return line }
         
         let absolute = URL(string: line, relativeTo: originalUrl)?.absoluteString ?? line
-        guard let encoded = absolute.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return line }
-        
-        return "http://127.0.0.1:\(port)/proxy?url=\(encoded)"
+        return VideoProxyServer.proxyUrl(for: absolute, port: port) ?? line
     }
 
     private func rewriteLineToDirect(line: String, originalUrl: URL) -> String {

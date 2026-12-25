@@ -14,6 +14,11 @@ public final class ExpoVideoCacheModule: Module {
     public func definition() -> ModuleDefinition {
         Name("ExpoVideoCache")
 
+        // Free the port, so that the server can start again after a JavaScript reload.
+        OnDestroy {
+            self.proxyServer?.stop()
+        }
+
         // MARK: - API Methods
         
         /// Initializes and starts the TCP proxy server on a background thread.
@@ -27,7 +32,10 @@ public final class ExpoVideoCacheModule: Module {
             let targetPort = port ?? 9000
             
             if let currentServer = self.proxyServer, currentServer.isRunning {
-                if self.activePort == targetPort { return }
+                if self.activePort == targetPort {
+                    currentServer.configure(maxCacheSize: cacheLimit, headOnlyCache: headOnlyCache ?? false)
+                    return
+                }
                 throw NSError(domain: "ExpoVideoCache", code: 409, userInfo: [NSLocalizedDescriptionKey: "Server active on \(self.activePort). Reload required."])
             }
             
@@ -55,11 +63,7 @@ public final class ExpoVideoCacheModule: Module {
                 return url
             }
             
-            guard let encodedUrl = url.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
-                return url
-            }
-            
-            return "http://127.0.0.1:\(self.activePort)/proxy?url=\(encodedUrl)"
+            return VideoProxyServer.proxyUrl(for: url, port: self.activePort) ?? url
         }
 
         /// Purges the disk cache directory.

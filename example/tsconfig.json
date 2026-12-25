@@ -3,6 +3,7 @@
   "compilerOptions": {
     "strict": true,
     "paths": {
+      "expo": ["./node_modules/expo"],
       "expo-video-cache": ["../src/index"],
       "expo-video-cache/*": ["../src/*"]
     }

@@ -11,7 +11,7 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
     // MARK: - Properties
 
     /// Unique identifier for tracing the lifecycle of this connection.
-    let id = UUID().uuidString.prefix(4).description
+    let id = UUID().uuidString
 
     /// Delegate to notify the parent server when this connection closes.
     weak var delegate: ProxyConnectionDelegate?
@@ -27,6 +27,11 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
 
     /// The current data source responsible for fetching or streaming the requested content.
     private var dataSource: DataSource?
+
+    private var isStopped = false
+
+    /// Guards `dataSource` and `isStopped`: the server can stop a connection from another thread.
+    private let lock = NSLock()
 
     /// Buffer to accumulate incoming raw HTTP request bytes.
     private var buffer = Data()
@@ -75,8 +80,12 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
     ///
     /// Cancels any active data source and closes the socket if still open.
     func stop() {
-        dataSource?.cancel()
+        lock.lock()
+        isStopped = true
+        let source = dataSource
         dataSource = nil
+        lock.unlock()
+        source?.cancel()
 
         if connection.state != .cancelled {
             connection.cancel()
@@ -128,29 +137,38 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
         let urlPart = String(path[range.upperBound...]).components(separatedBy: "&")[0]
         guard let decoded = urlPart.removingPercentEncoding, let url = URL(string: decoded) else { return stop() }
 
-        var byteRange: Range<Int>? = nil
-        for line in lines {
-            if line.lowercased().hasPrefix("range: bytes=") {
-                let val = line.dropFirst(13)
-                let components = val.components(separatedBy: "-")
-                if let start = Int(components[0]) {
-                    let end = (components.count > 1 && !components[1].isEmpty) ? Int(components[1]) : nil
-                    let safeEnd = (end != nil) ? (end! + 1) : Int.max
-                    byteRange = start..<safeEnd
-                }
-                break
-            }
-        }
+        // Never read local files on behalf of a client.
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return stop() }
 
-        dataSource = DataSource(
+        let prefix = "range: bytes="
+        let byteRange = lines.first { $0.lowercased().hasPrefix(prefix) }
+            .flatMap { Self.parseRange(String($0.dropFirst(prefix.count))) }
+
+        let source = DataSource(
             storage: storage, 
             url: url, 
             range: byteRange, 
             port: port, 
             segmentLimit: segmentLimit
         )
-        dataSource?.delegate = self
-        dataSource?.start()
+        source.delegate = self
+
+        lock.lock()
+        let isStopped = self.isStopped
+        if !isStopped { dataSource = source }
+        lock.unlock()
+
+        if !isStopped { source.start() }
+    }
+
+    /// Parses `0-99` or `100-`. Anything else, including suffix and multiple ranges, returns
+    /// `nil`: HTTP allows a server to ignore the header and send the whole resource.
+    private static func parseRange(_ value: String) -> Range<Int>? {
+        let parts = value.trimmingCharacters(in: .whitespaces).components(separatedBy: "-")
+        guard parts.count == 2, let start = Int(parts[0]), start < Int.max else { return nil }
+        if parts[1].isEmpty { return start..<Int.max }
+        guard let end = Int(parts[1]), end >= start, end < Int.max else { return nil }
+        return start..<(end + 1)
     }
 
     // MARK: - DataSourceDelegate Methods
@@ -161,7 +179,7 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
     ///   - headers: HTTP headers (e.g., Content-Type, Content-Length).
     ///   - status: HTTP status code (200 or 206).
     func didReceiveHeaders(headers: [String : String], status: Int) {
-        var response = "HTTP/1.1 \(status) \(status == 200 ? "OK" : "Partial Content")\r\n"
+        var response = "HTTP/1.1 \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))\r\n"
         response += "Connection: close\r\n"
         response += "Access-Control-Allow-Origin: *\r\n"
 

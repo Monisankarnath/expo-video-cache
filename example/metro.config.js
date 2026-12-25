@@ -11,6 +11,8 @@ config.resolver.blockList = [
   ...Array.from(config.resolver.blockList ?? []),
   new RegExp(path.resolve('..', 'node_modules', 'react')),
   new RegExp(path.resolve('..', 'node_modules', 'react-native')),
+  // The library's own Expo version is only for building it; bundling both breaks native modules.
+  new RegExp(path.resolve('..', 'node_modules', 'expo')),
 ];
 
 config.resolver.nodeModulesPaths = [
