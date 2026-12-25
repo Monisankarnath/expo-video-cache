@@ -271,9 +271,9 @@ final class ProxyTests: ProxyTestCase {
             .text("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n" + (0..<5).map { "#EXTINF:4,\n\($0).m4s\n" }.joined() + "#EXT-X-ENDLIST\n")
         }
         let lines = try await fetch("v.m3u8").text.components(separatedBy: "\n")
-        XCTAssertTrue(lines[1].contains("URI=\"http://127.0.0.1:\(proxy.port)/proxy?url="))
+        XCTAssertTrue(lines[1].contains("URI=\"http://127.0.0.1:\(proxy.port)\(VideoProxyServer.requestPrefix)"))
         let segments = lines.filter { $0.hasPrefix("http") }
-        XCTAssertEqual(segments.map { $0.contains("/proxy?url=") }, [true, true, true, false, false])
+        XCTAssertEqual(segments.map { $0.contains(VideoProxyServer.requestPrefix) }, [true, true, true, false, false])
         XCTAssertEqual(segments[4], origin.url("4.m4s"))
     }
 
@@ -324,7 +324,7 @@ final class ProxyTests: ProxyTestCase {
     func testSettingsCanChangeWhileRunning() async throws {
         origin.respond { _ in .text("#EXTM3U\n" + (0..<4).map { "#EXTINF:4,\n\($0).ts\n" }.joined() + "#EXT-X-ENDLIST\n") }
         func proxiedSegments() async throws -> Int {
-            try await fetch("v.m3u8").text.components(separatedBy: "\n").filter { $0.contains("/proxy?url=") }.count
+            try await fetch("v.m3u8").text.components(separatedBy: "\n").filter { $0.contains(VideoProxyServer.requestPrefix) }.count
         }
         let all = try await proxiedSegments()
         proxy.configure(maxCacheSize: 1 << 30, headOnlyCache: true)
@@ -377,16 +377,59 @@ final class ProxyTests: ProxyTestCase {
         let secret = cacheDirectory.deletingLastPathComponent().appendingPathComponent("\(UUID()).ts")
         try Data("secret".utf8).write(to: secret)
         defer { try? FileManager.default.removeItem(at: secret) }
-        let connection = NWConnection(host: "127.0.0.1", port: .init(rawValue: UInt16(proxy.port))!, using: .tcp)
-        connection.start(queue: .global())
-        defer { connection.cancel() }
-        connection.send(content: Data("GET /proxy?url=\(secret.absoluteString) HTTP/1.1\r\n\r\n".utf8), completion: .idempotent)
-        let received = expectation(description: "closed")
-        connection.receiveMessage { data, _, _, _ in
-            XCTAssertFalse(String(decoding: data ?? Data(), as: UTF8.self).contains("secret"))
-            received.fulfill()
+        let reply = try? await get(proxied(secret.absoluteString))
+        XCTAssertNil(reply)
+    }
+
+    /// Any app on the device can connect to the proxy, so knowing the port must not be enough.
+    func testRequestsWithoutTheSecretTokenAreRefused() async throws {
+        origin.respond { _ in .text("private") }
+        let target = origin.url("me")
+        let valid = proxied(target).absoluteString
+        let token = try XCTUnwrap(URL(string: valid)).lastPathComponent
+        let base = "http://127.0.0.1:\(proxy.port)"
+        for url in [
+            "\(base)/proxy?url=\(target)", "\(base)/proxy/?url=\(target)", "\(base)/?url=\(target)",
+            "\(base)/proxy/\(UUID().uuidString)?url=\(target)", "\(base)/proxy/\(token)x?url=\(target)",
+            "\(base)/proxy/\(token.dropLast())?url=\(target)", "\(base)/x?/proxy/\(token)?url=\(target)",
+        ] {
+            let reply = try? await get(URL(string: url)!)
+            XCTAssertNil(reply, url)
         }
-        await fulfillment(of: [received], timeout: 5)
+        XCTAssertEqual(origin.requests.count, 0, "Refused requests must never reach the origin")
+        let reply = try await get(URL(string: valid)!)
+        XCTAssertEqual(reply.text, "private")
+    }
+
+    func testCookiesAndCrossOriginAccessAreNotPassedToTheClient() async throws {
+        let headers = ["Set-Cookie": "session=new; Path=/", "Access-Control-Allow-Origin": "*", "X-Kept": "yes"]
+        origin.respond { request in
+            OriginResponse(headers: headers, body: Data((request.path.hasSuffix("m3u8") ? "#EXTM3U\n#EXT-X-ENDLIST\n" : "x").utf8))
+        }
+        defer { deleteOriginCookies() }
+        for path in ["seg.ts", "v.m3u8"] {
+            let reply = try await fetch(path)
+            XCTAssertNil(reply.header("Set-Cookie"), path)
+            XCTAssertNil(reply.header("Access-Control-Allow-Origin"), path)
+        }
+        let other = try await fetch("other.ts")
+        XCTAssertEqual(other.header("X-Kept"), "yes")
+    }
+
+    /// CDNs can protect streams with signed cookies, which the app receives when the user signs in.
+    func testTheAppsOwnCookiesStillReachTheOrigin() async throws {
+        serveBody()
+        HTTPCookieStorage.shared.setCookie(HTTPCookie(properties: [
+            .name: "CloudFront-Signature", .value: "abc", .domain: "127.0.0.1", .path: "/",
+        ])!)
+        defer { deleteOriginCookies() }
+        _ = try await fetch("seg.ts")
+        XCTAssertEqual(origin.requests.last?.headers["cookie"], "CloudFront-Signature=abc")
+    }
+
+    private func deleteOriginCookies() {
+        let storage = HTTPCookieStorage.shared
+        storage.cookies?.filter { $0.domain == "127.0.0.1" }.forEach(storage.deleteCookie)
     }
 
     func testCompressedOriginResponsesKeepTheirFullLength() async throws {

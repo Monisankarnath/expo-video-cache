@@ -67,12 +67,18 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
         self.headOnlyCache = headOnlyCache
     }
     
+    /// The start of every request the proxy accepts, up to the remote URL.
+    ///
+    /// Any app on the device can connect to the proxy, which fetches with this app's cookies. The
+    /// random token, new for each launch, keeps it to URLs this library handed out.
+    static let requestPrefix = "/proxy/\(UUID().uuidString.lowercased())?url="
+    
     /// The local URL through which `url` is cached, or `nil` if it can't be encoded.
     static func proxyUrl(for url: String, port: Int) -> String? {
         // `&` is legal in a query, but here it would end the `url` parameter.
         let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: "&"))
         guard let encoded = url.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
-        return "http://127.0.0.1:\(port)/proxy?url=\(encoded)"
+        return "http://127.0.0.1:\(port)\(requestPrefix)\(encoded)"
     }
     
     /// Changes the cache settings without interrupting playback.

@@ -215,8 +215,12 @@ internal final class DataSource: NetworkDownloaderDelegate {
     
     /// Origin headers that still hold for the response this proxy sends.
     private func forwardedHeaders(from response: HTTPURLResponse) -> [String: String] {
-        // These describe the origin's connection, or are set by the proxy itself.
-        var dropped: Set = ["connection", "keep-alive", "transfer-encoding", "content-type", "access-control-allow-origin"]
+        // These describe the origin's connection, are set by the proxy itself, or would share the
+        // app's session. URLSession has already stored any cookies for later requests.
+        var dropped: Set = [
+            "connection", "keep-alive", "transfer-encoding", "content-type",
+            "access-control-allow-origin", "set-cookie"
+        ]
         // URLSession has already decompressed the body, so its original length is wrong too.
         if response.value(forHTTPHeaderField: "Content-Encoding") != nil {
             dropped.formUnion(["content-encoding", "content-length"])

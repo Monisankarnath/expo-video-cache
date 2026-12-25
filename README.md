@@ -41,7 +41,7 @@ Unlike basic caching solutions that download files sequentially, this library im
 - **LRU Pruning:** Automatically manages disk usage. When the cache goes over the limit (e.g., 1GB), it silently deletes the least recently used files.
 - **Complete Files Only:** Downloads become cache entries only once every byte has arrived, so cancelled or interrupted requests can't leave a truncated segment behind.
 - **Byte-Range fMP4:** Streams that address one large file through `#EXT-X-BYTERANGE` are cached range by range, with correct `206` responses on replay.
-- **Local Only:** The proxy accepts connections from the device itself, never from the network.
+- **Private Proxy:** The proxy only accepts connections from the device itself, and only for URLs created by `convertUrl()`, which carry a random token. Other apps and other devices on the network can't use it.
 - **Zero-Config Android:** On Android, this module acts as a pass-through, leveraging the native ExoPlayer's built-in caching engine.
 
 ## 📦 Installation
@@ -247,6 +247,7 @@ await VideoCache.startServer(9000, 1024 * 1024 * 1024, false);
 - **HLS only**: This library is strictly optimized for HLS (`.m3u8`).
 - **Avoid large MP4s**: Do not use this for large static MP4 files (e.g., 500MB movies). The overhead of the proxy provides no benefit over native caching for single large files.
 - **Lifecycle**: The server persists as long as the app is alive. You do not need to stop/start it between screens.
+- **Don't store converted URLs**: `convertUrl()` results are only valid until the app is closed. Store the original URL and convert it when you play it.
 - **Live streams**: Live playlists are always fetched from the origin; only finished (VOD) playlists are cached for offline use.
 - **DRM**: Encrypted streams (FairPlay) are currently not supported. The manifest rewriting process breaks the signature validation required for DRM.
 

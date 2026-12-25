@@ -132,9 +132,9 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
         if parts.count < 2 { return stop() }
 
         let path = parts[1]
-        guard let range = path.range(of: "url=") else { return stop() }
+        guard path.hasPrefix(VideoProxyServer.requestPrefix) else { return stop() }
 
-        let urlPart = String(path[range.upperBound...]).components(separatedBy: "&")[0]
+        let urlPart = path.dropFirst(VideoProxyServer.requestPrefix.count).components(separatedBy: "&")[0]
         guard let decoded = urlPart.removingPercentEncoding, let url = URL(string: decoded) else { return stop() }
 
         // Never read local files on behalf of a client.
@@ -181,7 +181,6 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
     func didReceiveHeaders(headers: [String : String], status: Int) {
         var response = "HTTP/1.1 \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))\r\n"
         response += "Connection: close\r\n"
-        response += "Access-Control-Allow-Origin: *\r\n"
 
         for (k, v) in headers {
             response += "\(k): \(v)\r\n"
