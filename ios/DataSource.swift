@@ -160,7 +160,9 @@ internal final class DataSource: NetworkDownloaderDelegate {
         guard response.statusCode == 206, let range = range,
               let header = response.value(forHTTPHeaderField: "Content-Range"),
               let content = Self.parseContentRange(header),
-              content.start == range.lowerBound else { return nil }
+              content.start == range.lowerBound,
+              // Only the end of the resource may cut a range short.
+              content.end == range.upperBound - 1 || content.end + 1 == content.total else { return nil }
         
         let length = content.end - content.start + 1
         let isWhole = content.start == 0 && length == content.total

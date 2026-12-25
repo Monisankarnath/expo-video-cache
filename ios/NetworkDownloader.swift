@@ -46,12 +46,16 @@ final class NetworkDownloader {
     /// by ensuring only one thread is blocked waiting on the semaphore at a time.
     private let queue = DispatchQueue(label: "com.videocache.downloader")
     
-    private lazy var session: URLSession = {
+    /// Must not be `lazy`, which isn't thread-safe: simultaneous first downloads would each create a
+    /// session, and since both number their tasks from 1, `sessionRouter` would mix up the responses.
+    private let session: URLSession
+    
+    init() {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60.0
         config.httpMaximumConnectionsPerHost = 32
-        return URLSession(configuration: config, delegate: sessionRouter, delegateQueue: nil)
-    }()
+        session = URLSession(configuration: config, delegate: sessionRouter, delegateQueue: nil)
+    }
     
     // MARK: - API
     

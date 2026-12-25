@@ -102,6 +102,45 @@ final class ProxyTests: ProxyTestCase {
         XCTAssertEqual(reply.status, 416)
     }
 
+    /// A response that stops short, other than at the end of the file, isn't what was asked for.
+    func testShorterRangeThanRequestedIsNotCached() async throws {
+        origin.respond { [body] _ in
+            OriginResponse(status: 206, headers: ["Content-Range": "bytes 0-615/300000"], body: body.prefix(616))
+        }
+        _ = try await fetch("main.mp4", range: "0-718")
+        serveBody()
+        let retry = try await fetch("main.mp4", range: "0-718")
+        XCTAssertEqual(retry.body, body.prefix(719))
+    }
+
+    /// Players request audio and video together, so the very first downloads are simultaneous.
+    func testFirstSimultaneousDownloadsAreNotMixedUp() throws {
+        origin.respond { .text($0.path) }
+        for round in 0..<20 {
+            let downloader = NetworkDownloader()
+            let count = 4
+            let collectors = (0..<count).map { _ in Collector() }
+            let urls = (0..<count).map { URL(string: origin.url("\(round)-\($0).m3u8"))! }
+            DispatchQueue.concurrentPerform(iterations: count) { index in
+                _ = downloader.download(url: urls[index], range: nil, delegate: collectors[index])
+            }
+            for index in 0..<count {
+                guard collectors[index].done.wait(timeout: .now() + 2) == .success else {
+                    return XCTFail("Round \(round): download \(index) never got a response")
+                }
+                XCTAssertEqual(String(decoding: collectors[index].data, as: UTF8.self), "\(round)-\(index).m3u8")
+            }
+        }
+    }
+
+    private final class Collector: NetworkDownloaderDelegate {
+        var data = Data()
+        let done = DispatchSemaphore(value: 0)
+        func didReceiveResponse(task: NetworkTask, response: URLResponse) {}
+        func didReceiveData(task: NetworkTask, data: Data) { self.data += data }
+        func didComplete(task: NetworkTask, error: Error?) { done.signal() }
+    }
+
     // MARK: - Incomplete downloads
 
     func testCancelledDownloadIsNotCached() async throws {
