@@ -40,6 +40,38 @@ final class ProxyTests: ProxyTestCase {
         XCTAssertEqual(segment.body, body.subdata(in: 719..<200_001))
     }
 
+    /// iOS asks for the header and the first segment together or separately, so offline playback
+    /// can need the same bytes split differently than when they were saved.
+    func testRangesAreServedFromOtherSavedRanges() async throws {
+        serveBody()
+        _ = try await fetch("main.mp4", range: "0-99999")
+        _ = try await fetch("main.mp4", range: "100000-199999")
+        _ = try await fetch("main.mp4", range: "250000-399999")
+        origin.respond { _ in .text("gone", status: 500) }
+
+        for (range, expected) in [("0-718", 0..<719), ("719-99999", 719..<100_000), ("50000-150000", 50_000..<150_001),
+                                  ("0-199999", 0..<200_000), ("260000-399999", 260_000..<300_000)] {
+            let reply = try await fetch("main.mp4", range: range)
+            XCTAssertEqual(reply.status, 206, range)
+            XCTAssertEqual(reply.header("Content-Range"), "bytes \(expected.lowerBound)-\(expected.upperBound - 1)/300000")
+            XCTAssertEqual(reply.body, body.subdata(in: expected), range)
+        }
+        for range in ["150000-200000", "199999-260000", "200000-", "0-"] {
+            let reply = try await fetch("main.mp4", range: range)
+            XCTAssertEqual(reply.status, 500, "\(range) isn't completely saved")
+        }
+    }
+
+    func testRangesOfDifferentVersionsAreNotCombined() async throws {
+        origin.respond { [body] in .file(body.prefix(200_000), for: $0) }
+        _ = try await fetch("main.mp4", range: "0-999")
+        serveBody()
+        _ = try await fetch("main.mp4", range: "1000-1999")
+        origin.respond { _ in .text("gone", status: 500) }
+        let reply = try await fetch("main.mp4", range: "0-1999")
+        XCTAssertEqual(reply.status, 500)
+    }
+
     func testRangesAreServedFromACompleteCachedFile() async throws {
         serveBody()
         _ = try await fetch("seg.m4s")
@@ -261,6 +293,19 @@ final class ProxyTests: ProxyTestCase {
 
     // MARK: - Playlists
 
+    /// Opening a second connection delays the first frame, noticeably so on slow servers.
+    func testSegmentsReuseThePlaylistConnection() async throws {
+        origin.respond { request in
+            var response = OriginResponse.text(request.path.hasSuffix("m3u8") ? "#EXTM3U\n#EXT-X-ENDLIST" : "segment")
+            response.keepAlive = true
+            return response
+        }
+        _ = try await fetch("index.m3u8")
+        let segment = try await fetch("1.ts")
+        XCTAssertEqual(segment.text, "segment")
+        XCTAssertEqual(origin.connectionCount, 1)
+    }
+
     private let vod = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n"
 
     func testVodPlaylistIsAvailableOffline() async throws {
@@ -270,6 +315,84 @@ final class ProxyTests: ProxyTestCase {
         let offline = try await fetch("v.m3u8")
         XCTAssertEqual(offline.status, 200)
         XCTAssertEqual(offline.body, online.body)
+    }
+
+    private func qualities(_ playlist: Reply) -> [String] {
+        ["a", "b", "c"].filter { playlist.text.contains("\($0).m3u8") }
+    }
+
+    /// Offline, the player would retry a missing quality for a long time before trying another.
+    func testOfflineMasterPlaylistListsOnlyCachedQualities() async throws {
+        origin.respond { request in
+            switch request.path {
+            case "master.m3u8":
+                return .text("#EXTM3U\n" + ["a", "b", "c"].map { "#EXT-X-STREAM-INF:BANDWIDTH=1\n\($0).m3u8\n" }.joined())
+            case "a.m3u8", "b.m3u8", "c.m3u8":
+                let name = request.path.prefix(1)
+                return .text("""
+                #EXTM3U
+                #EXT-X-KEY:METHOD=AES-128,URI="\(name).key"
+                #EXT-X-MAP:URI="\(name).mp4",BYTERANGE="10@0"
+                #EXTINF:1,
+                #EXT-X-BYTERANGE:20@10
+                \(name).mp4
+                #EXT-X-ENDLIST
+                """)
+            default: return .file(ProxyTestCase.bytes(100), for: request)
+            }
+        }
+        _ = try await fetch("master.m3u8")
+        try startProxy(isOffline: true)
+        var master = try await fetch("master.m3u8")
+        XCTAssertEqual(qualities(master), ["a", "b", "c"], "Nothing is cached, so there is nothing to prefer")
+
+        for name in ["a", "b", "c"] { _ = try await fetch("\(name).m3u8") }
+        // a lacks its segment, and b its key.
+        _ = try await fetch("a.key")
+        _ = try await fetch("a.mp4", range: "0-9")
+        _ = try await fetch("b.mp4", range: "0-9")
+        _ = try await fetch("b.mp4", range: "10-29")
+        _ = try await fetch("c.key")
+        _ = try await fetch("c.mp4", range: "0-9")
+        _ = try await fetch("c.mp4", range: "10-29")
+        master = try await fetch("master.m3u8")
+        XCTAssertEqual(qualities(master), ["c"])
+        XCTAssertEqual(master.text.components(separatedBy: "#EXT-X-STREAM-INF").count, 2)
+
+        // An iPhone can download the header and the first segment together.
+        _ = try await fetch("b.key")
+        _ = try await fetch("a.mp4", range: "0-29")
+        master = try await fetch("master.m3u8")
+        XCTAssertEqual(qualities(master), ["a", "b", "c"])
+
+        try startProxy()
+        master = try await fetch("master.m3u8")
+        XCTAssertEqual(qualities(master), ["a", "b", "c"], "Online, every quality is available")
+    }
+
+    func testOfflineQualitiesNeedTheirAudio() async throws {
+        origin.respond { request in
+            if request.path == "master.m3u8" {
+                return .text("""
+                #EXTM3U
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="one",NAME="English",URI="one.m3u8"
+                #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="two",NAME="English",URI="two.m3u8"
+                #EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="one"
+                a.m3u8
+                #EXT-X-STREAM-INF:BANDWIDTH=2,AUDIO="two"
+                a.m3u8
+                """)
+            }
+            if request.path.hasSuffix("m3u8") {
+                return .text("#EXTM3U\n#EXTINF:1,\n\(request.path.dropLast(5)).ts\n#EXT-X-ENDLIST\n")
+            }
+            return .file(ProxyTestCase.bytes(100), for: request)
+        }
+        for path in ["master.m3u8", "a.m3u8", "a.ts", "one.m3u8", "two.m3u8", "two.ts"] { _ = try await fetch(path) }
+        try startProxy(isOffline: true)
+        let master = try await fetch("master.m3u8")
+        XCTAssertFalse(master.text.contains("BANDWIDTH=1,"))
+        XCTAssertTrue(master.text.contains("BANDWIDTH=2,"))
     }
 
     func testFailedPlaylistIsForwardedButNotCached() async throws {
@@ -376,6 +499,25 @@ final class ProxyTests: ProxyTestCase {
         try body.write(to: leftover)
         try startProxy()
         XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
+    }
+
+    /// iOS closes the socket of a suspended app, and the server isn't told.
+    func testServerRecoversAfterItsSocketWasClosed() async throws {
+        serveBody()
+        let url = proxied(origin.url("seg.ts"))
+        proxy.listener?.cancel()
+        try await waitUntil("the socket is closed") { !self.canConnect("127.0.0.1") }
+        XCTAssertTrue(proxy.isRunning, "The server doesn't notice by itself")
+
+        try proxy.restartIfUnreachable()
+        let reply = try await get(url)
+        XCTAssertEqual(reply.body, body, "URLs handed out earlier must keep working")
+    }
+
+    func testReachableServerIsNotRestarted() async throws {
+        let listener = proxy.listener
+        try proxy.restartIfUnreachable()
+        XCTAssertTrue(proxy.listener === listener)
     }
 
     func testRestartOnTheSamePort() async throws {

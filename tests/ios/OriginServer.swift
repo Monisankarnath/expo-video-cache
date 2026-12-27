@@ -14,6 +14,8 @@ struct OriginResponse {
     /// Send only this many body bytes, then follow `afterTruncation`.
     var sendOnly: Int?
     var afterTruncation: Truncation = .close
+    /// Lets the client send more requests on the same connection.
+    var keepAlive = false
     enum Truncation { case close, hang }
 
     static func text(_ string: String, status: Int = 200) -> OriginResponse {
@@ -50,6 +52,7 @@ final class OriginServer {
 
     var port: Int { Int(listener.port!.rawValue) }
     var requests: [OriginRequest] { lock.withLock { log } }
+    var connectionCount: Int { lock.withLock { connections.count } }
 
     init(_ handler: @escaping (OriginRequest) -> OriginResponse) throws {
         self.handler = handler
@@ -101,13 +104,15 @@ final class OriginServer {
 
     private func send(_ response: OriginResponse, on connection: NWConnection) {
         var headers = response.headers
-        headers["Connection"] = "close"
+        headers["Connection"] = response.keepAlive ? "keep-alive" : "close"
         if headers["Transfer-Encoding"] == nil { headers["Content-Length"] = "\(response.body.count)" }
         var data = Data("HTTP/1.1 \(response.status) X\r\n".utf8)
         for (key, value) in headers { data += Data("\(key): \(value)\r\n".utf8) }
         data += Data("\r\n".utf8) + response.body.prefix(response.sendOnly ?? response.body.count)
         let hang = response.sendOnly != nil && response.afterTruncation == .hang
-        connection.send(content: data, contentContext: hang ? .defaultMessage : .finalMessage, isComplete: true,
+        let staysOpen = hang || response.keepAlive
+        connection.send(content: data, contentContext: staysOpen ? .defaultMessage : .finalMessage, isComplete: true,
                         completion: .contentProcessed { _ in })
+        if response.keepAlive { read(connection, Data()) }
     }
 }

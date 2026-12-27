@@ -113,36 +113,57 @@ internal final class VideoCacheStorage {
     
     /// Finds cached bytes that satisfy a request.
     ///
-    /// A complete copy of the resource can answer any range within it. Otherwise only an entry
-    /// for exactly the same range matches, which is how byte-range fMP4 streams are cached.
+    /// Byte-range fMP4 keeps every segment in one file. Players don't always split it the same way:
+    /// iOS can ask for the header and the first segment together, or separately. So any files that
+    /// cover the range together will do, not only one for exactly that range.
     ///
     /// - Parameters:
     ///   - urlString: The remote URL.
     ///   - range: The requested bytes, or `nil` for the whole resource.
-    func cachedFile(for urlString: String, range: Range<Int>?) -> CachedFile? {
-        if let whole = validFile(for: urlString) {
-            guard let range = range else { return whole }
-            if range.lowerBound < whole.length {
-                let end = min(range.upperBound, whole.length)
-                return CachedFile(
-                    path: whole.path,
-                    fileOffset: range.lowerBound,
-                    start: range.lowerBound,
-                    length: end - range.lowerBound,
-                    total: whole.total
-                )
-            }
+    /// - Returns: The files to send, one after the other, or `nil` if any byte is missing.
+    func cachedFiles(for urlString: String, range: Range<Int>?) -> [CachedFile]? {
+        let path = getFilePath(for: urlString)
+        if let whole = validFile(at: path) {
+            guard let range = range else { return [whole] }
+            if range.lowerBound < whole.length { return [whole.part(from: range.lowerBound, to: range.upperBound)] }
             // The resource must have changed since it was cached.
             delete(for: urlString)
         }
         
         guard let range = range else { return nil }
-        return validFile(for: Self.rangeKey(for: urlString, range: range))
+        if let exact = validFile(at: Self.path(path, range: range)) { return [exact] }
+        return partialFiles(at: path, covering: range)
+    }
+    
+    /// Combines partial files, starting each one where the previous one ends.
+    private func partialFiles(at path: URL, covering range: Range<Int>) -> [CachedFile]? {
+        let prefix = path.lastPathComponent + "-"
+        let names = (try? fileManager.contentsOfDirectory(atPath: cacheDirectory.path)) ?? []
+        // The file reaching furthest comes first, so that as few as possible are used.
+        let candidates = names.compactMap { name -> (start: Int, end: Int)? in
+            guard name.hasPrefix(prefix) else { return nil }
+            let bounds = name.dropFirst(prefix.count).split(separator: "-").map { Int($0) }
+            guard bounds.count == 2, let start = bounds[0], let end = bounds[1], start < end else { return nil }
+            return (start, end)
+        }.sorted { $0.end > $1.end }
+        
+        var files: [CachedFile] = []
+        var position = range.lowerBound
+        while position < range.upperBound, files.isEmpty || position != files[0].total {
+            let next = candidates.lazy
+                .filter { $0.start <= position && $0.end > position }
+                .compactMap { self.validFile(at: Self.path(path, range: $0.start..<$0.end)) }
+                .first { $0.start <= position && $0.start + $0.length > position && (files.isEmpty || $0.total == files[0].total) }
+            guard let file = next?.part(from: position, to: range.upperBound) else { return nil }
+            files.append(file)
+            position += file.length
+        }
+        return files
     }
     
     /// Reads an entire cached resource into memory. Intended for playlists.
     func getCachedData(for urlString: String) -> Data? {
-        guard let file = validFile(for: urlString) else { return nil }
+        guard let file = validFile(at: getFilePath(for: urlString)) else { return nil }
         return try? Data(contentsOf: file.path)
     }
     
@@ -161,9 +182,9 @@ internal final class VideoCacheStorage {
     ///   - total: The size of the whole resource, if known.
     ///   - expectedLength: The number of bytes to be downloaded, if known.
     func makeWriter(for urlString: String, range: Range<Int>?, start: Int, total: Int?, expectedLength: Int?) -> CacheWriter? {
-        let key = range.map { Self.rangeKey(for: urlString, range: $0) } ?? urlString
+        let path = getFilePath(for: urlString)
         return CacheWriter(
-            destination: getFilePath(for: key),
+            destination: range.map { Self.path(path, range: $0) } ?? path,
             start: start,
             total: total,
             isWholeResource: range == nil,
@@ -173,17 +194,17 @@ internal final class VideoCacheStorage {
         }
     }
     
-    /// Byte-range fMP4 uses one URL for every segment, so partial entries are keyed by range too.
-    private static func rangeKey(for urlString: String, range: Range<Int>) -> String {
-        "\(urlString)-\(range.lowerBound)-\(range.upperBound)"
+    /// Where part of a resource is stored, given the path for the whole resource.
+    private static func path(_ whole: URL, range: Range<Int>) -> URL {
+        whole.deletingLastPathComponent()
+            .appendingPathComponent("\(whole.lastPathComponent)-\(range.lowerBound)-\(range.upperBound)")
     }
     
-    /// Returns the entry for a key if it is intact, and marks it as recently used.
+    /// Returns the entry at a path if it is intact, and marks it as recently used.
     ///
     /// Files that don't match their recorded extent are ignored. That covers damaged files and
     /// those written by versions of this library that could leave truncated files behind.
-    private func validFile(for key: String) -> CachedFile? {
-        let path = getFilePath(for: key)
+    private func validFile(at path: URL) -> CachedFile? {
         guard let extent = CacheExtent.read(from: path),
               let size = (try? fileManager.attributesOfItem(atPath: path.path))?[.size] as? Int,
               size > 0, size == extent.length else { return nil }

@@ -22,7 +22,7 @@ protocol ProxyConnectionDelegate: AnyObject {
 internal final class VideoProxyServer: ProxyConnectionDelegate {
     
     /// The underlying TCP listener.
-    private var listener: NWListener?
+    private(set) var listener: NWListener?
     
     /// Disk-backed storage used for caching video data.
     private let storage: VideoCacheStorage
@@ -45,6 +45,8 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
     // Internal constant: How many segments to cache when headOnlyCache is true.
     private let HEAD_SEGMENT_LIMIT = 3
     
+    private let isOffline: () -> Bool
+
     /// Indicates whether the server is currently running.
     ///
     /// This property is thread-safe and reflects the authoritative server state.
@@ -61,7 +63,16 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
     ///   - maxCacheSize: The maximum allowed size of the disk cache, in bytes.
     ///   - headOnlyCache: If true, only the first few segments of each video are cached.
     ///   - cacheDirectory: Overrides the cache location. Used by tests for isolation.
-    init(port: Int, maxCacheSize: Int, headOnlyCache: Bool = false, cacheDirectory: URL? = nil) {
+    ///   - isOffline: Overrides the network check. Used by tests.
+    init(
+        port: Int,
+        maxCacheSize: Int,
+        headOnlyCache: Bool = false,
+        cacheDirectory: URL? = nil,
+        isOffline: (() -> Bool)? = nil
+    ) {
+        let network = NetworkStatus.shared
+        self.isOffline = isOffline ?? { network.isOffline }
         self.port = port
         self.storage = VideoCacheStorage(maxCacheSize: maxCacheSize, directory: cacheDirectory)
         self.headOnlyCache = headOnlyCache
@@ -171,6 +182,33 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
         }
     }
     
+    /// Starts the server again if it no longer accepts connections.
+    ///
+    /// iOS can close the socket of a suspended app without telling the listener, which would make
+    /// every video fail until the app is restarted.
+    func restartIfUnreachable() throws {
+        if acceptsConnections() { return }
+        stop()
+        try start()
+    }
+    
+    private func acceptsConnections() -> Bool {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(truncatingIfNeeded: port).bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+    }
+    
     private static func error(_ message: String) -> NSError {
         NSError(domain: "VideoProxyServer", code: 500, userInfo: [NSLocalizedDescriptionKey: message])
     }
@@ -218,7 +256,8 @@ internal final class VideoProxyServer: ProxyConnectionDelegate {
             connection: connection,
             storage: storage,
             port: port,
-            initialSegmentsToCache: limit
+            initialSegmentsToCache: limit,
+            isOffline: isOffline
         )
         
         handler.delegate = self

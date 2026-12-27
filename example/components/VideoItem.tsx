@@ -5,46 +5,54 @@ import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-na
 import NetInfo from "@react-native-community/netinfo";
 import type { TestVideo } from "../utils/testVideos";
 
+// How much of an upcoming video to load. Enough to start instantly without using much data.
+const PRELOAD_SECONDS = 5;
+
 type Props = {
   source: VideoSource;
   video: TestVideo;
   isActive: boolean;
   height: number;
+  /** Called when the active video starts playing. */
+  onStart: () => void;
 };
 
-export default function VideoItem({ source, video, isActive, height }: Props) {
+export default function VideoItem({ source, video, isActive, height, onStart }: Props) {
   const [isMuted, setIsMuted] = useState(true);
   const { width } = useWindowDimensions();
   const wasOfflineRef = useRef(false);
   const isActiveRef = useRef(isActive);
+
+  // Creating the player starts loading the video, even while it is paused.
+  const player = useVideoPlayer(source, (player) => {
+    player.loop = true;
+    player.muted = isMuted;
+    player.bufferOptions = { preferredForwardBufferDuration: PRELOAD_SECONDS };
+  });
+
   useEffect(() => {
     isActiveRef.current = isActive;
+    // 0 lets the player decide how much to buffer while it is being watched.
+    player.bufferOptions = {
+      preferredForwardBufferDuration: isActive ? 0 : PRELOAD_SECONDS,
+    };
     if (isActive) {
       player.play();
     } else {
       player.pause();
     }
-  }, [isActive]);
+  }, [isActive, player]);
 
-  const player = useVideoPlayer(source, (player) => {
-    player.loop = true;
-    player.muted = isMuted;
-  });
   const { status, error } = useEvent(player, "statusChange", {
     status: player.status,
   });
 
-  // Report how each video did when it is scrolled away.
+  const { isPlaying } = useEvent(player, "playingChange", {
+    isPlaying: player.playing,
+  });
   useEffect(() => {
-    if (!isActive) return;
-    const startedAt = Date.now();
-    return () => {
-      const watched = ((Date.now() - startedAt) / 1000).toFixed(1);
-      console.log(
-        `[video] ${video.title} (${video.format}): ${player.status}, played ${player.currentTime.toFixed(1)}s in ${watched}s`,
-      );
-    };
-  }, [isActive, player, video]);
+    if (isActive && isPlaying) onStart();
+  }, [isActive, isPlaying]);
 
   useEffect(() => {
     player.muted = isMuted;
@@ -53,7 +61,6 @@ export default function VideoItem({ source, video, isActive, height }: Props) {
     const unsubscribe = NetInfo.addEventListener((state) => {
       const isConnected = state.isConnected ?? true;
       if (wasOfflineRef.current && isConnected) {
-        console.log("🛜 Connection restored, reloading player...");
         player.replace(source);
         if (isActiveRef.current) {
           player.play();

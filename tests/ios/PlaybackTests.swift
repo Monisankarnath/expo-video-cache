@@ -50,6 +50,31 @@ final class PlaybackTests: ProxyTestCase {
         try await assertPlaysOnlineThenOffline("master-range.m3u8")
     }
 
+    /// The player starts with the first quality listed, which here isn't the cached one.
+    func testOfflinePlaybackStartsWithTheCachedQuality() async throws {
+        let clip = try await clip()
+        for playlist in ["media.m3u8", "range.m3u8"] {
+            origin = try OriginServer { request in
+                if request.path == "master.m3u8" {
+                    let qualities = ["high/", "low/"].map {
+                        "#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180\n\($0)\(playlist)\n"
+                    }
+                    return .text("#EXTM3U\n" + qualities.joined())
+                }
+                let path = String(request.path.split(separator: "/").last ?? "")
+                return clip.respond(to: OriginRequest(path: path, range: request.range, headers: request.headers))
+            }
+            try startProxy()
+            _ = try await fetch("master.m3u8")
+            _ = try await fetch("high/\(playlist)")
+            try await play(proxied(origin.url("low/\(playlist)")), seconds: 5.8)
+            origin.stop()
+
+            try startProxy(isOffline: true)
+            try await play(proxied(origin.url("master.m3u8")), seconds: 0.5, timeout: 5)
+        }
+    }
+
     func testHeadOnlyFMP4CrossesFromProxyToOrigin() async throws {
         let clip = try await clip()
         try startProxy(headOnly: true)

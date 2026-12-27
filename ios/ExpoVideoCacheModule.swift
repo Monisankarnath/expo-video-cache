@@ -19,6 +19,18 @@ public final class ExpoVideoCacheModule: Module {
             self.proxyServer?.stop()
         }
 
+        // iOS can close the server's socket while the app is suspended.
+        OnAppEntersForeground {
+            guard let server = self.proxyServer else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try server.restartIfUnreachable()
+                } catch {
+                    NSLog("[ExpoVideoCache] Failed to restart the server: \(error.localizedDescription)")
+                }
+            }
+        }
+
         // MARK: - API Methods
         
         /// Initializes and starts the TCP proxy server on a background thread.

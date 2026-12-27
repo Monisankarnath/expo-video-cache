@@ -10,6 +10,17 @@ struct CachedFile {
     let length: Int
     /// The size of the whole remote resource, if known.
     let total: Int?
+    
+    /// Limits the file to the given positions within the remote resource.
+    func part(from newStart: Int, to newEnd: Int) -> CachedFile {
+        CachedFile(
+            path: path,
+            fileOffset: fileOffset + newStart - start,
+            start: newStart,
+            length: min(start + length, newEnd) - newStart,
+            total: total
+        )
+    }
 }
 
 /// Which part of a resource a cache file holds.

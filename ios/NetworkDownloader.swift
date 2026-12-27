@@ -48,7 +48,9 @@ final class NetworkDownloader {
     
     /// Must not be `lazy`, which isn't thread-safe: simultaneous first downloads would each create a
     /// session, and since both number their tasks from 1, `sessionRouter` would mix up the responses.
-    private let session: URLSession
+    ///
+    /// Playlists use it too, so that segments can reuse their connection to the server.
+    let session: URLSession
     
     init() {
         let config = URLSessionConfiguration.default

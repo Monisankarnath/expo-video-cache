@@ -19,12 +19,13 @@ class ProxyTestCase: XCTestCase {
         try? FileManager.default.removeItem(at: cacheDirectory)
     }
 
-    func startProxy(maxCacheSize: Int = 1 << 30, headOnly: Bool = false) throws {
+    func startProxy(maxCacheSize: Int = 1 << 30, headOnly: Bool = false, isOffline: Bool = false) throws {
         proxy?.stop()
         // `swift test --parallel` runs each test in its own process, so ports can occasionally clash.
         for attempt in 1...5 {
             proxy = VideoProxyServer(port: .random(in: 20000..<40000), maxCacheSize: maxCacheSize,
-                                     headOnlyCache: headOnly, cacheDirectory: cacheDirectory)
+                                     headOnlyCache: headOnly, cacheDirectory: cacheDirectory,
+                                     isOffline: { isOffline })
             do { return try proxy.start() } catch where attempt < 5 { continue }
         }
     }

@@ -1,6 +1,6 @@
-import { clearVideoCacheAsync, VideoSource } from "expo-video";
 import React, { useEffect, useRef, useState, useMemo } from "react";
 import {
+  BackHandler,
   FlatList,
   LayoutChangeEvent,
   Platform,
@@ -11,24 +11,16 @@ import {
   Text,
 } from "react-native";
 import VideoItem from "./VideoItem";
-import { convertUrl, clearCache } from "../utils/videoCache";
+import { convertUrl } from "../utils/videoCache";
 import { testVideos } from "../utils/testVideos";
 
-// Set EXPO_PUBLIC_AUTO_ADVANCE to a number of seconds to step through every video hands-free.
-const autoAdvanceSeconds = Number(process.env.EXPO_PUBLIC_AUTO_ADVANCE ?? 0);
-
-// Helper to safely extract URI string from VideoSource
-const getUriFromSource = (source: VideoSource): string | null => {
-  if (typeof source === "string") {
-    return source;
-  }
-  if (source && typeof source === "object" && source.uri) {
-    return source.uri;
-  }
-  return null;
+type Props = {
+  /** How many upcoming videos to load while the current one plays. */
+  preload: number;
+  onBack: () => void;
 };
 
-export default function Stream() {
+export default function Stream({ preload, onBack }: Props) {
   const [listHeight, setListHeight] = useState(0);
 
   // 2. Dynamic Source Generation (The Fix 🛠️)
@@ -42,9 +34,10 @@ export default function Stream() {
     }));
   }, []);
 
-  const [activeViewableItem, setActiveViewableItem] = useState<string | null>(
-    getUriFromSource(videoSources[0]),
-  );
+  const [activeIndex, setActiveIndex] = useState(0);
+  // The last video that may load. It only moves on once the current video has started, so that
+  // on a slow connection upcoming videos don't take bandwidth the current one is waiting for.
+  const [loadUpTo, setLoadUpTo] = useState(0);
 
   // Viewability Config for TikTok-style snapping
   const viewabilityConfigCallbackPairs = useRef([
@@ -57,23 +50,22 @@ export default function Stream() {
       }: {
         viewableItems: ListViewToken[];
       }) => {
-        if (viewableItems.length > 0 && viewableItems[0].isViewable) {
-          setActiveViewableItem(getUriFromSource(viewableItems[0].item));
+        const index = viewableItems[0]?.index;
+        if (typeof index === "number") {
+          setActiveIndex(index);
         }
       },
     },
   ]);
 
-  const listRef = useRef<FlatList>(null);
+  // Android's back button returns to the start screen instead of closing the app.
   useEffect(() => {
-    if (!autoAdvanceSeconds || listHeight === 0) return;
-    let index = 0;
-    const timer = setInterval(() => {
-      index = (index + 1) % testVideos.length;
-      listRef.current?.scrollToIndex({ index, animated: index !== 0 });
-    }, autoAdvanceSeconds * 1000);
-    return () => clearInterval(timer);
-  }, [listHeight]);
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      onBack();
+      return true;
+    });
+    return () => subscription.remove();
+  }, [onBack]);
 
   const onLayout = (e: LayoutChangeEvent) => {
     const { height } = e.nativeEvent.layout;
@@ -82,42 +74,33 @@ export default function Stream() {
     }
   };
 
-  const handleClearCache = async () => {
-    try {
-      // Clear Expo's native cache (Android)
-      clearVideoCacheAsync()
-        .then(() => console.log("🤖 Expo video cache cleared!"))
-        .catch((e) => console.error("Failed to clear expo cache:", e));
-
-      // Clear our custom Proxy cache (iOS)
-      clearCache()
-        .then(() => console.log("🍎 Native proxy cache cleared!"))
-        .catch((e) => console.error("Failed to clear proxy cache:", e));
-    } catch (error) {
-      console.error("Failed to clear cache:", error);
-    }
-  };
-
   return (
     <View style={styles.container} onLayout={onLayout}>
       {listHeight > 0 && (
         <FlatList
-          ref={listRef}
           data={videoSources}
-          extraData={activeViewableItem}
+          extraData={[activeIndex, loadUpTo]}
           style={styles.container}
-          renderItem={({ item, index }) => (
-            <VideoItem
-              source={item}
-              video={testVideos[index]}
-              isActive={activeViewableItem === getUriFromSource(item)}
-              height={listHeight}
-            />
-          )}
-          keyExtractor={(item) => getUriFromSource(item) ?? ""}
+          renderItem={({ item, index }) => {
+            // Each VideoItem creates its player when it mounts, which starts loading the video.
+            // Keep the previous one too, for swiping back.
+            if (index < activeIndex - 1 || index > Math.max(activeIndex, loadUpTo)) {
+              return <View style={{ height: listHeight }} />;
+            }
+            return (
+              <VideoItem
+                source={item}
+                video={testVideos[index]}
+                isActive={index === activeIndex}
+                height={listHeight}
+                onStart={() => setLoadUpTo(index + preload)}
+              />
+            );
+          }}
+          keyExtractor={(item) => item.uri}
           pagingEnabled
           removeClippedSubviews={Platform.OS === "ios"} // Safer to disable on Android if seeing black screens
-          windowSize={3} // Optimization: Render 3 items at a time
+          windowSize={5} // The current item plus 2 on each side, so that 2 can preload
           initialNumToRender={1}
           maxToRenderPerBatch={2}
           viewabilityConfigCallbackPairs={
@@ -133,12 +116,9 @@ export default function Stream() {
         />
       )}
 
-      {/* Clear Cache Button Overlay */}
-      <View style={styles.controls}>
-        <TouchableOpacity style={styles.button} onPress={handleClearCache}>
-          <Text style={styles.buttonText}>Clear Cache</Text>
-        </TouchableOpacity>
-      </View>
+      <TouchableOpacity style={styles.back} onPress={onBack}>
+        <Text style={styles.backText}>Back</Text>
+      </TouchableOpacity>
     </View>
   );
 }
@@ -148,19 +128,17 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "#000",
   },
-  controls: {
+  back: {
     position: "absolute",
     top: 70,
-    right: 20,
+    left: 20,
     zIndex: 100,
-  },
-  button: {
     backgroundColor: "rgba(255, 255, 255, 0.8)",
     paddingHorizontal: 16,
     paddingVertical: 8,
     borderRadius: 20,
   },
-  buttonText: {
+  backText: {
     color: "#000",
     fontWeight: "bold",
     fontSize: 14,

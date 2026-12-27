@@ -152,7 +152,8 @@ export default function Stream() {
         pagingEnabled
         // other FlatList optimizations...
       />
-      {/* Clear cache button calls clearVideoCacheAsync() + VideoCache.clearCache() */}
+      {/* Clear the cache from a screen without videos:
+          expo-video's clearVideoCacheAsync() fails while any player exists */}
     </View>
   );
 }
@@ -203,6 +204,30 @@ export default function VideoItem({ source, isActive, height }: Props) {
 ```
 
 This trio (`App.tsx` + `Stream.tsx` + `VideoItem.tsx`) forms a complete, production-style vertical feed that uses **expo-video-cache** on iOS and **native ExoPlayer caching** on Android.
+
+### ⚡ Make the Next Video Start Instantly
+
+Once the current video has started playing, create the next video's player and leave it paused. It loads through the cache like any other video, so there is nothing extra to call:
+
+```typescript
+const nextPlayer = useVideoPlayer(convertUrl(nextUrl), (player) => {
+  // Load about 5 seconds, enough to start instantly without using much data
+  player.bufferOptions = { preferredForwardBufferDuration: 5 };
+});
+```
+
+When it becomes the current video, let it buffer normally and play it:
+
+```typescript
+player.bufferOptions = { preferredForwardBufferDuration: 0 };
+player.play();
+```
+
+Don't create it earlier: on a slow connection, it takes bandwidth the current video needs to start.
+
+In a `FlatList`, mounting the next item is enough, because each item creates its own player. See `Stream.tsx` and `VideoItem.tsx` in the example app, which loads the next 2 videos this way.
+
+**Why there is no `prefetch(url)` function:** an HLS video usually comes in several qualities, and `AVPlayer` picks one based on what it played before. Files downloaded ahead of time are often for a quality it doesn't use. A paused player picks its own quality, so what it loads is what it plays.
 
 ### 📱 Platform Support
 

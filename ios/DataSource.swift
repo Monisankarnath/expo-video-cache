@@ -39,6 +39,7 @@ internal final class DataSource: NetworkDownloaderDelegate {
     private var manifestTask: URLSessionDataTask?
     private var isManifest: Bool
     private let segmentLimit: Int
+    private let isOffline: Bool
     
     /// Guards the state below: `cancel()` and network callbacks arrive on different threads.
     private let lock = NSLock()
@@ -55,12 +56,14 @@ internal final class DataSource: NetworkDownloaderDelegate {
     ///   - range: The requested byte range (optional).
     ///   - port: The local proxy port (used for manifest rewriting).
     ///   - segmentLimit: The number of initial segments to cache.
-    init(storage: VideoCacheStorage, url: URL, range: Range<Int>?, port: Int, segmentLimit: Int) {
+    ///   - isOffline: Whether the device has no network connection.
+    init(storage: VideoCacheStorage, url: URL, range: Range<Int>?, port: Int, segmentLimit: Int, isOffline: Bool) {
         self.storage = storage
         self.url = url
         self.range = range
         self.port = port
         self.segmentLimit = segmentLimit
+        self.isOffline = isOffline
         
         let urlString = url.absoluteString.lowercased()
         self.isManifest = url.pathExtension.lowercased().contains("m3u8") || urlString.contains(".m3u8")
@@ -74,14 +77,16 @@ internal final class DataSource: NetworkDownloaderDelegate {
     func start() {
         if isManifest {
             if let data = storage.getCachedData(for: url.absoluteString), let content = Self.playlist(from: data) {
-                sendRewrittenManifest(content)
+                sendRewrittenManifest(
+                    isOffline ? OfflinePlaylist(storage: storage).keepingCachedQualities(in: content, url: url) : content
+                )
             } else {
                 downloadManifest()
             }
             return
         }
         
-        if let file = storage.cachedFile(for: url.absoluteString, range: range), serve(file) {
+        if let files = storage.cachedFiles(for: url.absoluteString, range: range), serve(files) {
             return
         }
         startStreamDownload()
@@ -106,32 +111,42 @@ internal final class DataSource: NetworkDownloaderDelegate {
     // MARK: - Disk Path (Cache Hit)
     
     /// Sends cached bytes to the client.
-    /// - Returns: `false`, having sent nothing, if the file can't be opened.
-    private func serve(_ file: CachedFile) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: file.path) else { return false }
-        defer { try? handle.close() }
-        guard (try? handle.seek(toOffset: UInt64(file.fileOffset))) != nil else { return false }
+    /// - Parameter files: At least one file, each starting where the previous one ends.
+    /// - Returns: `false`, having sent nothing, if a file can't be opened.
+    private func serve(_ files: [CachedFile]) -> Bool {
+        var handles: [FileHandle] = []
+        defer { handles.forEach { try? $0.close() } }
+        for file in files {
+            guard let handle = try? FileHandle(forReadingFrom: file.path) else { return false }
+            handles.append(handle)
+            guard (try? handle.seek(toOffset: UInt64(file.fileOffset))) != nil else { return false }
+        }
         
+        let length = files.reduce(0) { $0 + $1.length }
         var headers = [
             "Content-Type": getMimeType(url: url),
-            "Content-Length": "\(file.length)",
+            "Content-Length": "\(length)",
             "Accept-Ranges": "bytes"
         ]
         if range != nil {
-            let total = file.total.map(String.init) ?? "*"
-            headers["Content-Range"] = "bytes \(file.start)-\(file.start + file.length - 1)/\(total)"
+            let total = files[0].total.map(String.init) ?? "*"
+            headers["Content-Range"] = "bytes \(files[0].start)-\(files[0].start + length - 1)/\(total)"
         }
         delegate?.didReceiveHeaders(headers: headers, status: range == nil ? 200 : 206)
         
-        var remaining = file.length
-        while remaining > 0 {
-            let data = handle.readData(ofLength: min(64 * 1024, remaining))
-            if data.isEmpty { break }
-            remaining -= data.count
-            delegate?.didReceiveData(data: data)
+        for (file, handle) in zip(files, handles) {
+            var remaining = file.length
+            while remaining > 0 {
+                let data = handle.readData(ofLength: min(64 * 1024, remaining))
+                if data.isEmpty {
+                    delegate?.didComplete(error: NSError(domain: "DiskError", code: 500))
+                    return true
+                }
+                remaining -= data.count
+                delegate?.didReceiveData(data: data)
+            }
         }
-        
-        delegate?.didComplete(error: remaining == 0 ? nil : NSError(domain: "DiskError", code: 500))
+        delegate?.didComplete(error: nil)
         return true
     }
     
@@ -255,7 +270,7 @@ internal final class DataSource: NetworkDownloaderDelegate {
     
     private func downloadManifest() {
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        let task = NetworkDownloader.shared.session.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
             guard let data = data, let response = response as? HTTPURLResponse, error == nil else {
                 self.delegate?.didComplete(error: error ?? NSError(domain: "NetError", code: 500))

@@ -41,6 +41,8 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
     /// If positive, only the first N segments are cached.
     private let segmentLimit: Int
 
+    private let isOffline: () -> Bool
+
     // MARK: - Initialization
 
     /// Initializes a new connection handler.
@@ -50,11 +52,19 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
     ///   - storage: The shared cache storage manager.
     ///   - port: The port number of the proxy server.
     ///   - initialSegmentsToCache: The number of initial segments to cache.
-    init(connection: NWConnection, storage: VideoCacheStorage, port: Int, initialSegmentsToCache: Int) {
+    ///   - isOffline: Whether the device has no network connection.
+    init(
+        connection: NWConnection,
+        storage: VideoCacheStorage,
+        port: Int,
+        initialSegmentsToCache: Int,
+        isOffline: @escaping () -> Bool
+    ) {
         self.connection = connection
         self.storage = storage
         self.port = port
         self.segmentLimit = initialSegmentsToCache
+        self.isOffline = isOffline
     }
 
     // MARK: - Lifecycle Methods
@@ -149,7 +159,8 @@ internal final class ClientConnectionHandler: DataSourceDelegate {
             url: url, 
             range: byteRange, 
             port: port, 
-            segmentLimit: segmentLimit
+            segmentLimit: segmentLimit,
+            isOffline: isOffline()
         )
         source.delegate = self
 
